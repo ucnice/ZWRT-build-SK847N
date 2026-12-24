@@ -1,0 +1,205 @@
+# =============================================================================
+# ZWRT × 创维 Skyworth SK-D847N 云端编译工作流
+#
+# 放置位置：任意仓库的 .github/workflows/build-sk-d847n.yml
+#           （不需要 Fork fxfall/ZWRT，本工作流自行拉取上游源码）
+# 触发方式：仓库 Actions 页 → 左侧 "Build ZWRT SK-D847N" → Run workflow
+# 产物位置：Releases（免登录下载）或本次运行的 Artifacts
+#
+# 前置设置：若 "发布 Release" 报 403，进入
+#           Settings → Actions → General → Workflow permissions
+#           选择 "Read and write permissions" 后重跑即可
+#
+# 上游源码：https://github.com/fxfall/ZWRT  （分支 next，
+#           ImmortalWrt 25.12 + Linux 7.3.x，Target: zte / zx279133）
+# 机型标识：skyworth_sk-d847n
+# =============================================================================
+name: Build ZWRT SK-D847N
+
+on:
+  workflow_dispatch:
+    inputs:
+      zwrt_ref:
+        description: "fxfall/ZWRT 分支 / 标签 / Commit（默认 next）"
+        type: string
+        default: "next"
+      publish_release:
+        description: "编译成功后创建 Release（便于免登录下载）"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+# 同一分支同时只跑一个构建，避免并发抢内存导致 OOM
+concurrency:
+  group: build-sk-d847n-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DEVICE: skyworth_sk-d847n
+  ZWRT_REPO: https://github.com/fxfall/ZWRT.git
+  CCACHE_MAXSIZE: "2G"
+  CCACHE_COMPILERCHECK: content
+
+jobs:
+  build:
+    name: Build skyworth_sk-d847n @ ${{ github.event.inputs.zwrt_ref || 'next' }}
+    runs-on: ubuntu-24.04
+    # 标准 runner 硬上限 360 分钟；这里留 10 分钟给收尾步骤
+    timeout-minutes: 350
+    steps:
+      - name: 释放磁盘空间
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc \
+                      /opt/hostedtoolcache/CodeQL /usr/local/share/boost || true
+          sudo docker image prune --all --force || true
+          df -h /
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y --no-install-recommends \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar file flex \
+            gawk gettext gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man \
+            intltool lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev \
+            libltdl-dev libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool libyaml-dev libz-dev lld llvm lrzsz mkisofs msmtp nano \
+            ninja-build p7zip p7zip-full patch pkgconf python3 python3-pip python3-ply \
+            python3-docutils python3-pyelftools qemu-utils re2c rsync scons squashfs-tools \
+            subversion swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+
+      - name: 拉取 ZWRT 源码
+        env:
+          REF: ${{ github.event.inputs.zwrt_ref || 'next' }}
+        run: |
+          # 用 git init + fetch 而不是 clone：后续若把 zwrt/ 纳入缓存，目录非空时 clone 会失败
+          git init -q -b main zwrt
+          cd zwrt
+          git remote add origin "$ZWRT_REPO"
+          if ! git fetch --depth 1 origin "$REF"; then
+            echo "浅抓取失败，改为完整抓取 $REF"
+            git fetch origin "$REF"
+          fi
+          git checkout -q --detach FETCH_HEAD
+
+          COMMIT="$(git rev-parse --short HEAD)"
+          echo "ZWRT_COMMIT=$COMMIT" >> "$GITHUB_ENV"
+          echo "REF_USED=$REF" >> "$GITHUB_ENV"
+          echo "上游提交：$COMMIT（ref=$REF）"
+          git log -1 --format='%s'
+          echo "内核版本：$(sed -n 's/^LINUX_VERSION-7\.3 *= *//p' target/linux/generic/kernel-7.3)"
+
+      - name: 恢复 ccache
+        uses: actions/cache@v4
+        with:
+          path: zwrt/.ccache
+          key: ccache-${{ env.DEVICE }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ env.DEVICE }}-
+
+      - name: 恢复源码包缓存 dl/
+        uses: actions/cache@v4
+        with:
+          path: zwrt/dl
+          key: dl-${{ env.DEVICE }}-${{ github.run_id }}
+          restore-keys: |
+            dl-${{ env.DEVICE }}-
+
+      - name: 安装 feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 生成配置（3 行最小 config）
+        working-directory: zwrt
+        run: |
+          cat > .config <<'EOF'
+          CONFIG_TARGET_zte=y
+          CONFIG_TARGET_zte_zx279133=y
+          CONFIG_TARGET_zte_zx279133_DEVICE_skyworth_sk-d847n=y
+          CONFIG_CCACHE=y
+          EOF
+          make defconfig
+
+          # 机型行必须生效，否则会静默编成别的 profile，白等几小时
+          grep -q '^CONFIG_TARGET_zte_zx279133_DEVICE_skyworth_sk-d847n=y' .config \
+            || { echo "::error::profile 未生效，检查机型标识"; exit 1; }
+
+          echo "=== 关键配置核验 ==="
+          grep -E '^CONFIG_TARGET_zte_zx279133_DEVICE_|^CONFIG_PACKAGE_kmod-mt7915e=|^CONFIG_PACKAGE_kmod-mt7916-firmware=|^CONFIG_TARGET_ROOTFS_INITRAMFS_SEPARATE=' .config || true
+          cp .config ../build.config
+
+      - name: 下载源码包
+        working-directory: zwrt
+        run: make download -j8 || make download -j1 V=s || echo "部分源码下载失败，交由编译阶段重试"
+
+      - name: 编译
+        working-directory: zwrt
+        run: |
+          make -j"$(nproc)" || make -j1 V=s
+          echo "=== 产物目录 ==="
+          ls -lh bin/targets/zte/zx279133/
+          echo "=== ccache 统计 ==="
+          [ -x staging_dir/host/bin/ccache ] && staging_dir/host/bin/ccache -s || true
+
+      - name: 收集产物
+        if: always()
+        run: |
+          mkdir -p out
+          find zwrt/bin/targets/zte/zx279133 -maxdepth 1 -type f \
+            \( -name '*.bin' -o -name '*.itb' -o -name 'sha256sums' -o -name 'profiles.json' \) \
+            -exec cp -v {} out/ \; 2>/dev/null || true
+          cp -v build.config out/device.config 2>/dev/null || true
+          if [ ! -f out/sha256sums ] && [ -n "$(ls -A out 2>/dev/null)" ]; then
+            (cd out && sha256sum * > sha256sums)
+          fi
+          ls -lh out 2>/dev/null || echo "无产物（编译可能早退）"
+
+      - name: 写入运行摘要
+        if: always()
+        run: |
+          {
+            echo "### ZWRT SK-D847N 编译结果"
+            echo ""
+            echo "- 上游：\`fxfall/ZWRT@${REF_USED:-next}\` / \`${ZWRT_COMMIT:-unknown}\`"
+            echo "- 机型：\`skyworth_sk-d847n\`"
+            echo ""
+            if [ -d out ] && [ -n "$(ls -A out)" ]; then
+              echo "| 文件 | 大小 |"
+              echo "| :--- | :--- |"
+              for f in out/*; do
+                echo "| \`$(basename "$f")\` | $(du -h "$f" | cut -f1) |"
+              done
+            else
+              echo "未产出文件，请查看\"编译\"步骤日志。"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: 上传 Artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-${{ env.DEVICE }}-${{ github.run_number }}
+          path: out/*
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: 发布 Release
+        if: success() && inputs.publish_release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: zwrt-${{ env.DEVICE }}-${{ github.run_number }}
+          name: ZWRT ${{ env.DEVICE }} build ${{ github.run_number }}
+          body: |
+            设备：`${{ env.DEVICE }}`（创维 SK-D847N，ZX279133 + MT7916 Wi-Fi 6）
+
+            上游：`fxfall/ZWRT@${{ env.REF_USED }}` / `${{ env.ZWRT_COMMIT }}`
+
+            由 GitHub Actions 自动编译，维护者未在本机复现实机验证；刷机前请备份
+            `boot` / `parameter tags` / `wlan` 等只读分区，并按上游
+            `docs/flashing/ttl-flash-sk-d847n.md` 流程操作。
+          files: out/*
+          fail_on_unmatched_files: false
