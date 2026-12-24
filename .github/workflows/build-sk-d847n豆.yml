@@ -1,0 +1,229 @@
+# =============================================================================
+# ZWRT 自动编译工作流（按 fxfall/ZWRT Issue #269 官方教程整理，目标机型 SK-D847N）
+#
+# 仓库结构（轻量配置仓库，不需要 Fork 源码）：
+#   my-zwrt-build/
+#   ├── configs/
+#   │   └── my.config              # 机型 + 插件配置（见同目录 my.config）
+#   └── .github/
+#       └── workflows/
+#           └── build-zwrt.yml     # 本文件
+#
+# 触发：Actions → Build ZWRT Firmware → Run workflow
+# 产物：Releases（tag 形如 zwrt-20261224-a73ee058）+ Artifacts
+#
+# 前置：Settings → Actions → General → Workflow permissions
+#       选择 "Read and write permissions"，否则发布 Release 会 403
+# =============================================================================
+name: Build ZWRT Firmware
+
+on:
+  workflow_dispatch:
+    inputs:
+      zwrt_ref:
+        description: "fxfall/ZWRT 分支 / 标签 / Commit（默认 next，建议锁 SHA 保证可复现）"
+        type: string
+        default: "next"
+      config_file:
+        description: "配置文件路径"
+        required: true
+        default: "configs/my.config"
+      enable_ccache:
+        description: "启用 ccache + dl 缓存加速（首次建缓存，后续从 45-90 分钟降到 15-25 分钟）"
+        type: boolean
+        default: true
+      all_kmods:
+        description: "编译全部 kmod 并打包（自建 kmod 源用；需上游含 66c51749 之后的修复）"
+        type: boolean
+        default: false
+
+  # 如需每周自动同步上游并发布固件，取消下面两行注释
+  # schedule:
+  #   - cron: "0 20 * * 0"
+
+permissions:
+  contents: write
+
+env:
+  # 按编译器内容哈希校验：Actions 每次重建工具链，gcc 的 mtime 变化会让默认 mtime 校验全部失效
+  CCACHE_COMPILERCHECK: content
+  CCACHE_SLOPPINESS: file_macro,locale,time_macros
+  # 单份缓存限制 4G，GitHub 每仓库缓存总额 10G
+  CCACHE_MAXSIZE: 4G
+
+jobs:
+  build:
+    name: Build ZWRT (${{ github.event.inputs.zwrt_ref || 'next' }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Checkout config repo
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android \
+                      /usr/local/share/boost /opt/hostedtoolcache/CodeQL || true
+          sudo docker image prune --all --force || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler file flex gawk gettext \
+            gcc-multilib g++-multilib git gperf haveged help2man intltool \
+            lib32gcc-s1 libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses-dev libpython3-dev libreadline-dev \
+            libssl-dev libtool libyaml-dev lld llvm ninja-build p7zip p7zip-full patch \
+            pkgconf python3 python3-pip python3-ply python3-docutils python3-pyelftools \
+            qemu-utils re2c rsync scons squashfs-tools subversion swig texinfo time \
+            uglifyjs upx-ucl unzip wget xmlto xsltproc xxd zlib1g-dev zstd
+
+      # 缓存必须在 clone 之后恢复：clone 要求目标目录为空
+      - name: Clone fxfall/ZWRT
+        id: zwrt
+        env:
+          REF: ${{ github.event.inputs.zwrt_ref || 'next' }}
+        run: |
+          if ! git clone --depth=1 -b "$REF" https://github.com/fxfall/ZWRT.git zwrt 2>/dev/null; then
+            echo "按分支/标签克隆失败，改用按 Commit 抓取：$REF"
+            rm -rf zwrt
+            git init -q zwrt
+            cd zwrt
+            git remote add origin https://github.com/fxfall/ZWRT.git
+            git fetch --depth=1 origin "$REF"
+            git checkout -q --detach FETCH_HEAD
+            cd ..
+          fi
+          SHA=$(git -C zwrt rev-parse --short HEAD)
+          DATE=$(TZ='Asia/Shanghai' date +'%Y%m%d')
+          echo "sha=${SHA}" >> "$GITHUB_OUTPUT"
+          echo "tag=zwrt-${DATE}-${SHA}" >> "$GITHUB_OUTPUT"
+          echo "上游提交：${SHA}"
+          echo "内核版本：$(sed -n 's/^LINUX_VERSION-7\.3 *= *//p' zwrt/target/linux/generic/kernel-7.3)"
+
+      - name: Restore ccache & dl cache
+        if: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            zwrt/.ccache
+            zwrt/dl
+          # key 带 run_id：每次构建都回写增量缓存；写死 key 命中后不会再保存新对象
+          key: zwrt-ccache-${{ hashFiles('configs/**') }}-${{ github.run_id }}
+          restore-keys: |
+            zwrt-ccache-${{ hashFiles('configs/**') }}-
+            zwrt-ccache-
+
+      - name: Add custom feeds / plugins (optional)
+        working-directory: zwrt
+        run: |
+          # 【方式 A】追加第三方 feed：
+          # echo "src-git extra https://github.com/<owner>/<repo>.git" >> feeds.conf.default
+
+          # 【方式 B】单插件直接克隆：
+          # mkdir -p package/custom
+          # git clone --depth=1 https://github.com/<owner>/<plugin-repo>.git package/custom/<plugin-repo>
+          true
+
+      - name: Update & install feeds
+        working-directory: zwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Apply .config
+        env:
+          CONFIG_FILE: ${{ inputs.config_file || 'configs/my.config' }}
+          ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+          ALL_KMODS: ${{ inputs.all_kmods || false }}
+        run: |
+          test -f "$CONFIG_FILE" || { echo "::error::找不到配置文件 $CONFIG_FILE"; exit 1; }
+
+          cp "$CONFIG_FILE" zwrt/.config
+          # CONFIG_CCACHE 挂在 if DEVEL 下，必须两行同时写，否则 defconfig 会静默清掉
+          if [ "$ENABLE_CCACHE" = "true" ]; then
+            printf '\nCONFIG_DEVEL=y\nCONFIG_CCACHE=y\n' >> zwrt/.config
+          fi
+          if [ "$ALL_KMODS" = "true" ]; then
+            echo "CONFIG_ALL_KMODS=y" >> zwrt/.config
+          fi
+
+          cd zwrt
+          make defconfig
+
+          echo "=== 生效的机型 ==="
+          grep -E '^CONFIG_TARGET_zte_zx279133_DEVICE_' .config | head -3
+          grep -q '^CONFIG_TARGET_zte_zx279133_DEVICE_' .config \
+            || { echo "::error::配置里没有机型行，检查 CONFIG_TARGET_*_DEVICE_*=y"; exit 1; }
+          grep -q '^CONFIG_CCACHE=y' .config \
+            || echo "::warning::CONFIG_CCACHE 未生效，检查是否缺少 CONFIG_DEVEL=y"
+
+      - name: Download sources
+        working-directory: zwrt
+        run: |
+          make download -j"$(nproc)" || make download -j1 V=s || echo "部分源码下载失败，交由编译阶段重试"
+          # 清掉下载失败时留下的 <1KB 错误页，避免后续校验/解包报错
+          find dl -size -1024c -exec rm -f {} \; 2>/dev/null || true
+
+      - name: Build firmware
+        working-directory: zwrt
+        env:
+          ENABLE_CCACHE: ${{ github.event_name != 'workflow_dispatch' || inputs.enable_ccache }}
+        run: |
+          if [ "$ENABLE_CCACHE" = "true" ]; then
+            CCACHE_DIR="$PWD/.ccache" ccache -z || true
+          fi
+          make -j"$(nproc)" || make -j1 V=s
+          if [ "$ENABLE_CCACHE" = "true" ]; then
+            echo "===== ccache 命中率统计 ====="
+            CCACHE_DIR="$PWD/.ccache" ccache -s || true
+          fi
+          echo "===== 产物 ====="
+          ls -lh bin/targets/*/*/ 2>/dev/null || true
+
+      - name: Collect artifacts
+        if: always()
+        env:
+          ALL_KMODS: ${{ inputs.all_kmods || false }}
+        run: |
+          mkdir -p release
+          find zwrt/bin/targets -mindepth 3 -maxdepth 3 -type f -exec cp -v {} release/ \; 2>/dev/null || true
+          if [ "$ALL_KMODS" = "true" ]; then
+            KMOD_DIR=$(find zwrt/bin/targets -mindepth 3 -maxdepth 3 -type d -name packages | head -1)
+            if [ -n "$KMOD_DIR" ]; then
+              tar -C "$(dirname "$KMOD_DIR")" -cf - packages | zstd -T0 -9 -o release/zwrt-kmods-packages.tar.zst
+            fi
+          fi
+          if [ ! -f release/sha256sums ] && [ -n "$(ls -A release 2>/dev/null)" ]; then
+            (cd release && sha256sum * > sha256sums)
+          fi
+          ls -lh release/ || echo "无产物"
+
+      - name: Upload artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zwrt-firmware-${{ github.run_number }}
+          path: release/*
+          if-no-files-found: warn
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.zwrt.outputs.tag }}
+          name: "ZWRT ${{ steps.zwrt.outputs.tag }}"
+          body: |
+            - 源码：`fxfall/ZWRT@${{ github.event.inputs.zwrt_ref || 'next' }}`（`${{ steps.zwrt.outputs.sha }}`）
+            - 配置：`${{ inputs.config_file || 'configs/my.config' }}`
+            - 缓存：ccache = `${{ inputs.enable_ccache }}`，all_kmods = `${{ inputs.all_kmods }}`
+
+            由 GitHub Actions 自动编译，未在本机复现实机验证。刷机前请备份
+            `boot` / `parameter tags` / `wlan` 等只读分区，并按上游
+            `docs/flashing/ttl-flash-sk-d847n.md` 流程操作。
+          files: release/*
+          fail_on_unmatched_files: false
